@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
-    [string] $DllPath
+    [string] $DllPath,
+    [switch] $TemplateOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -345,6 +346,98 @@ public sealed class CitateCopyDataReceiver : IDisposable
         return DefWindowProc(messageWindow, message, wParam, lParam);
     }
 }
+
+// Drive only the native edit in this test instance's owned dialog. Never send
+// keyboard input to the desktop or to the user's active Word window.
+public static class CitatePillTest
+{
+    // CustomDocumentProperties lacks the type info PowerShell's COM binder needs.
+    public static object AddProperty(object props, string key, string value)
+    {
+        // The shipped template itself may already carry ZOTERO_PREF_1.
+        try {
+            object old = props.GetType().InvokeMember("Item", System.Reflection.BindingFlags.GetProperty,
+                null, props, new object[] { key });
+            RemoveProperty(old);
+        }
+        catch (System.Reflection.TargetInvocationException e) {
+            if (!(e.InnerException is ArgumentException)) throw; // Missing property (E_INVALIDARG)
+        }
+        return props.GetType().InvokeMember("Add", System.Reflection.BindingFlags.InvokeMethod,
+            null, props, new object[] { key, false, 4, value });
+    }
+
+    public static void RemoveProperty(object prop)
+    {
+        prop.GetType().InvokeMember("Delete", System.Reflection.BindingFlags.InvokeMethod,
+            null, prop, null);
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr FindWindowEx(IntPtr parent, IntPtr previous, string name, string title);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll")]
+    static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+    [DllImport("user32.dll")]
+    static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct GuiThreadInfo {
+        public int size, flags;
+        public IntPtr active, focus, capture, menu, move, caret;
+        public int left, top, right, bottom;
+    }
+    [DllImport("user32.dll")]
+    static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+
+    public static bool Focused;
+    public static volatile bool StopWaiting;
+    public static Thread Respond(int owner, int process, string text, int key)
+    {
+        Focused = false;
+        StopWaiting = false;
+        Thread thread = new Thread(delegate() {
+            DateTime end = DateTime.UtcNow.AddSeconds(4);
+            while (!StopWaiting && DateTime.UtcNow < end) {
+                IntPtr dlg = IntPtr.Zero;
+                while ((dlg = FindWindowEx(IntPtr.Zero, dlg, "#32770", null)) != IntPtr.Zero) {
+                    uint pid;
+                    uint tid = GetWindowThreadProcessId(dlg, out pid);
+                    if (pid != process || GetWindow(dlg, 4) != new IntPtr(owner)
+                        || !IsWindowVisible(dlg)) continue;
+                    IntPtr edit = GetDlgItem(dlg, 101);
+                    if (edit == IntPtr.Zero) continue;
+                    var info = new GuiThreadInfo();
+                    info.size = Marshal.SizeOf(info);
+                    Focused = GetGUIThreadInfo(tid, ref info) && info.focus == edit;
+                    foreach (char c in text)
+                        SendMessage(edit, 0x102, new IntPtr((int)c), IntPtr.Zero); // WM_CHAR
+                    if (key > 0)
+                        PostMessage(edit, 0x100, new IntPtr(key), IntPtr.Zero); // WM_KEYDOWN
+                    else if (key == -1)
+                        PostMessage(dlg, 6, IntPtr.Zero, IntPtr.Zero); // WA_INACTIVE
+                    // A regression in Enter/Esc must not hang the Word test.
+                    for (int wait = 0; wait < 100 && IsWindowVisible(dlg); wait++)
+                        Thread.Sleep(10);
+                    if (IsWindowVisible(dlg) && GetDlgItem(dlg, 101) == edit)
+                        PostMessage(dlg, 0x10, IntPtr.Zero, IntPtr.Zero);
+                    return;
+                }
+                Thread.Sleep(5);
+            }
+        });
+        thread.IsBackground = true;
+        thread.Start();
+        return thread;
+    }
+}
 "@
 
     function Assert-NativeSuccess {
@@ -406,61 +499,36 @@ public sealed class CitateCopyDataReceiver : IDisposable
     }
 
     Write-Host "Starting isolated hidden Word..."
-    if (Get-Process WINWORD -ErrorAction SilentlyContinue) {
-        throw "Close all Word windows before running this focused test"
+    $before = @(Get-Process WINWORD -ErrorAction SilentlyContinue | ForEach-Object Id)
+    if ($before -and !$TemplateOnly) {
+        throw "Close all Word windows before running native connector tests"
     }
-    $wordPath = (Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WINWORD.EXE").'(default)'
-    if (-not $wordPath) {
-        throw "Could not locate WINWORD.EXE"
+    # A new COM instance avoids taking over an open document. The native DLL can
+    # fall back to the active Word process, so only exercise it with Word closed.
+    $instance = New-Object -ComObject Word.Application
+    $created = @(Get-Process WINWORD | Where-Object { $_.Id -notin $before })
+    if ($created.Count -ne 1 -or $instance.Visible -or $instance.Documents.Count) {
+        throw "Could not identify a new empty Word instance"
     }
-    $wordProcess = Start-Process -FilePath $wordPath -ArgumentList "/Automation -Embedding /a /q /n" -PassThru
-    $activationDeadline = [DateTime]::UtcNow.AddSeconds(20)
-    while (-not $word -and [DateTime]::UtcNow -lt $activationDeadline) {
-        try {
-            $word = [Runtime.InteropServices.Marshal]::GetActiveObject("Word.Application")
-        }
-        catch {
-            Start-Sleep -Milliseconds 100
-        }
-    }
-    if (-not $word) {
-        throw "Isolated Word instance did not register for COM automation within 20 seconds"
-    }
-
-    Write-Host "Word registered; waiting for COM readiness..."
-    $readinessDeadline = [DateTime]::UtcNow.AddSeconds(20)
-    while (-not $document -and [DateTime]::UtcNow -lt $readinessDeadline) {
-        try {
-            $word.Visible = $false
-            Write-Host "Word visibility configured."
-            $word.DisplayAlerts = 0
-            Write-Host "Word alerts configured."
-            $word.AutomationSecurity = 1
-            $document = $word.Documents.Open($localTemplatePath, $false, $false)
-        }
-        catch [Runtime.InteropServices.COMException] {
-            if ($_.Exception.HResult -ne -2147418111) { # RPC_E_CALL_REJECTED
-                throw
-            }
-            Start-Sleep -Milliseconds 100
-        }
-    }
-    if (-not $document) {
-        throw "Isolated Word instance did not become ready within 20 seconds"
-    }
+    $wordProcess = $created[0]
+    $word = $instance
+    $word.DisplayAlerts = 0
+    $word.AutomationSecurity = 1
+    $document = $word.Documents.Open($localTemplatePath, $false, $false)
+    $word.AutomationSecurity = 3
     $document.Activate()
 
     Write-Host "Checking compiled template keybindings..."
     $word.Run("AutoExec")
     $word.CustomizationContext = $document
-    $ctrlShiftZ = $word.BuildKeyCode(512, 256, 90) # wdKeyControl, wdKeyShift, wdKeyZ
+    $ctrlShiftZ = $word.BuildKeyCode(512, [ref]256, [ref]90) # wdKeyControl, wdKeyShift, wdKeyZ
     $citationBinding = $word.FindKey($ctrlShiftZ)
     if ($citationBinding.Command -notmatch "ZoteroExpandMacrosOrCite$") {
         throw "Ctrl+Shift+Z is not bound to ZoteroExpandMacrosOrCite in the compiled template"
     }
     $backslashBinding = $word.FindKey($word.BuildKeyCode(220))
-    if ($backslashBinding.Command -match "CitateMacroPillTrigger|ZoteroExpandMacrosOrCite") {
-        throw "The compiled template still intercepts the ordinary backslash key"
+    if ($backslashBinding.Command -notmatch "CitateOpenCitationPill$") {
+        throw "The compiled template is missing the Word citation pill binding"
     }
 
     Write-Host "Checking compiled VBA integration payloads..."
@@ -497,8 +565,73 @@ public sealed class CitateCopyDataReceiver : IDisposable
     if ($fallbackPayload.Contains("-ZoteroIntegrationMacroContext")) {
         throw "The no-macro fallback unexpectedly sent macro context"
     }
+    Write-Host "Checking native Word citation pill..."
+    function Test-LiteralBackslash([string] $Prefix, [string] $Message) {
+        Set-DocumentTextAndCaret $Prefix
+        # Dismiss an unexpected modal dialog so the failed assertion can run.
+        $driver = [CitatePillTest]::Respond($word.ActiveWindow.Hwnd, $wordProcess.Id, "", 27)
+        $word.Run("CitateOpenCitationPill")
+        [CitatePillTest]::StopWaiting = $true
+        if (!$driver.Join(5000) -or [CitatePillTest]::Focused) {
+            throw $Message
+        }
+        Assert-Equal $document.Content.Text "$Prefix\`r" $Message
+    }
+    Test-LiteralBackslash "Before " "Receiver without a pill event should type a backslash"
+
+    function Test-PillInput([string] $Text, [int] $Key, [string] $Expected) {
+        Set-DocumentTextAndCaret "Before "
+        $driver = [CitatePillTest]::Respond($word.ActiveWindow.Hwnd, $wordProcess.Id, $Text, $Key)
+        $word.Run("CitateOpenCitationPill")
+        if (!$driver.Join(5000) -or ![CitatePillTest]::Focused) {
+            throw "The isolated Word pill did not focus its native edit"
+        }
+        Assert-Equal $document.Content.Text "Before $Expected`r" "Unexpected text after pill key $Key"
+        if ($Expected.Length -gt 1) {
+            $payload = $copyDataReceiver.WaitForPayload(2000)
+            if (!$payload.Contains("-ZoteroIntegrationCommand expandMacroPill ") -or
+                    !$payload.Contains('-ZoteroIntegrationMacroContext "' + $Expected + ' "')) {
+                throw "Pill did not send the exact macro expression"
+            }
+        }
+    }
+
+    $available = [Threading.EventWaitHandle]::new($true, [Threading.EventResetMode]::ManualReset,
+        "Local\Citate.MacroPill.1.$PID")
+    try {
+        Test-PillInput "42 usc 1983" 13 "\42 usc 1983"
+        Test-PillInput "42 usc 1984`b3 " 13 "\42 usc 1983 "
+        Test-PillInput "discard" 27 ""
+        Test-PillInput "click away" -1 ""
+        Test-PillInput "\" 0 "\"
+        Test-PillInput "ncgs90-21.11(a)" 13 "\ncgs90-21.11(a)"
+        Test-PillInput "" 13 ""
+
+        Test-LiteralBackslash "C:" "Backslash inside a path should stay literal"
+        foreach ($data in @('<data><prefs><pref name="inlineMacroCapture" value="false"/></prefs></data>',
+                '{"prefs":{"inlineMacroCapture":false},"dataVersion":4}',
+                '<data><prefs><pref name="fieldType" value="Bookmark"/></prefs></data>',
+                '{"prefs":{"fieldType":"Bookmark"},"dataVersion":4}')) {
+            # Split inside the preference name, like Word's property chunking.
+            $split = if ($data.Contains("MacroCapture")) { $data.IndexOf("MacroCapture") } else { $data.IndexOf("Type") }
+            $props = $document.CustomDocumentProperties
+            $first = [CitatePillTest]::AddProperty($props, "ZOTERO_PREF_1", $data.Substring(0, $split))
+            $second = [CitatePillTest]::AddProperty($props, "ZOTERO_PREF_2", $data.Substring($split))
+            Test-LiteralBackslash "Before " "Disabled or bookmark document should type a backslash"
+            [CitatePillTest]::RemoveProperty($first)
+            [CitatePillTest]::RemoveProperty($second)
+        }
+    }
+    finally {
+        $available.Dispose()
+    }
     $copyDataReceiver.Dispose()
     $copyDataReceiver = $null
+    if ($TemplateOnly) {
+        Write-Host "PASS: compiled shortcut, native pill, cancellation, preferences and payloads"
+        return
+    }
+
 
     Write-Host "Attaching native connector..."
     $status = [CitateWordIntegrationNative]::GetDocument($document.FullName, [ref] $nativeDocument)
@@ -602,11 +735,11 @@ finally {
         try { [CitateWordIntegrationNative]::FreeDocument($nativeDocument) } catch {}
     }
     if ($document) {
-        try { $document.Close(0) } catch {}
+        try { $document.Close([ref]0) } catch {}
         [Runtime.InteropServices.Marshal]::FinalReleaseComObject($document) | Out-Null
     }
     if ($word) {
-        try { $word.Quit() } catch {}
+        try { $word.Quit([ref]0) } catch {}
         [Runtime.InteropServices.Marshal]::FinalReleaseComObject($word) | Out-Null
     }
     if ($wordProcess -and -not $wordProcess.HasExited) {

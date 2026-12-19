@@ -669,10 +669,46 @@ for (let cls of [Document, Field]) {
 	}
 }
 
+// An event scoped to this running Citate process lets Word check the two live
+// preferences locally, even before the first integration command. No polling,
+// persisted flag, or call into the app on the typing path.
+function publishMacroPillAvailability() {
+	let kernel = ctypes.open("kernel32.dll");
+	let createEvent = kernel.declare("CreateEventW", ctypes.winapi_abi,
+		ctypes.voidptr_t, ctypes.voidptr_t, ctypes.int, ctypes.int, ctypes.jschar.ptr);
+	let closeHandle = kernel.declare("CloseHandle", ctypes.winapi_abi, ctypes.int, ctypes.voidptr_t);
+	let name = "Local\\Citate.MacroPill.1." + Zotero.Utilities.Internal.getProcessID();
+	let prefs = ["integration.inlineMacroCapture", "integration.wordMacroPill"];
+	let handle = null;
+	function update() {
+		let enabled = prefs.every(pref => Zotero.Prefs.get(pref));
+		if (enabled && !handle) {
+			let event = createEvent(null, 1, 1, name);
+			if (event.isNull()) {
+				Zotero.debug("Could not enable the Word citation pill: " + ctypes.winLastError);
+				return;
+			}
+			handle = event;
+		}
+		else if (!enabled && handle) {
+			closeHandle(handle);
+			handle = null;
+		}
+	}
+	let observers = prefs.map(pref => Zotero.Prefs.registerObserver(pref, update));
+	Zotero.addShutdownListener(() => {
+		for (let observer of observers) Zotero.Prefs.unregisterObserver(observer);
+		if (handle) closeHandle(handle);
+		kernel.close();
+	});
+	update();
+}
+
 function initIntegration() {
 	// start plug-in installer
 	var { Installer } = ChromeUtils.importESModule("resource://zotero-winword-integration/installer.mjs");
 	new Installer();
+	publishMacroPillAvailability();
 }
 
 export { Application, initIntegration as init };

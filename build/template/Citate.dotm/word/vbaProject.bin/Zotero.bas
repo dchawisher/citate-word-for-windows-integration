@@ -25,7 +25,7 @@ Option Explicit
 
 ' Version of the Citate VBA template code, stamped on every log line. Bump
 ' whenever the .bas sources change so logs identify which build produced them.
-Public Const CITATE_VBA_VERSION As String = "1.1.0"
+Public Const CITATE_VBA_VERSION As String = "1.2.0"
 
 Private Const CP_UTF8 = 65001
 Private Const WM_COPYDATA = &H4A
@@ -107,8 +107,58 @@ Public Sub AutoExec()
     KeyBindings.Add KeyCategory:=wdKeyCategoryMacro, _
         Command:="ZoteroExpandMacrosOrCite", _
         KeyCode:=BuildKeyCode(wdKeyControl, wdKeyShift, wdKeyZ)
+    #If VBA7 Then
+        KeyBindings.Add KeyCategory:=wdKeyCategoryMacro, _
+            Command:="CitateOpenCitationPill", KeyCode:=BuildKeyCode(wdKeyBackSlash)
+    #End If
     ThisDocument.Saved = True
 End Sub
+
+#If VBA7 Then
+' Synchronous entry from the backslash binding. Keep the actual Word range
+' as the authority. Nothing is sent to Citate until the user presses Enter.
+Public Sub CitateOpenCitationPill()
+    Dim target As Range, preceding As Range, token As String
+    Dim x As Long, y As Long, w As Long, h As Long, pid As Long
+    Dim receiver As LongPtr, owner As LongPtr
+    On Error GoTo Literal
+    Set target = Selection.Range.Duplicate
+    If target.Start <> target.End Then GoTo Literal
+    If target.Information(wdInFieldCode) Or target.Information(wdInFieldResult) Then GoTo Literal
+    Set preceding = target.Duplicate
+    If preceding.MoveStart(wdCharacter, -1) <> 0 Then
+        ' Same prose boundaries as extractMacroInputAtCursor. Leave paths alone.
+        If InStr(" " & vbTab & vbCr & vbLf & Chr$(11) & Chr$(7) & ChrW(160) & _
+                "([{""'" & ChrW(&H201C) & ChrW(&H2018), preceding.Text) = 0 Then GoTo Literal
+    End If
+    Call FindZoteroWindow
+    receiver = ZotWnd
+    If receiver = 0 Then GoTo Literal
+    Call GetWindowThreadProcessId(receiver, pid)
+    If Not PillAvailable(pid) Then GoTo Literal
+    If Not DocumentAllowsPill(ActiveDocument) Then GoTo Literal
+    ActiveWindow.GetPoint x, y, w, h, target
+
+    owner = ActiveWindow.hwnd
+    token = ReadCitationPill(owner, x, y, h)
+    On Error GoTo Done
+    If Len(token) = 0 Then Exit Sub
+    If ActiveWindow.hwnd <> owner Or Not (ActiveDocument Is target.Document) Then Exit Sub
+    If Not Selection.Range.IsEqual(target) Then Exit Sub
+    ' Leave a recoverable literal if Citate exits, the input does not match,
+    ' or the user types on before the native exact-range check.
+    Selection.TypeText token
+    If Len(token) = 1 Or InStr(2, token, "\") Or InStr(token, """") Then Exit Sub
+    If Not PillAvailable(pid) Then Exit Sub
+    Call ZoteroCommand("expandMacroPill", False, _
+        " -ZoteroIntegrationMacroContext """ & token & " """, receiver)
+    Exit Sub
+Literal:
+    On Error Resume Next
+    Selection.TypeText "\"
+Done:
+End Sub
+#End If
 
 ' Appends a timestamped, version-stamped line to %TEMP%\citate-word.log.
 ' Best-effort: logging must never break the operation that called it. The log
@@ -256,7 +306,8 @@ Function EnumWindowsCallback(ByVal hwnd As Long, ByVal lParams As Long) As Long 
 End Function ' }
 
 
-Sub ZoteroCommand(cmd As String, bringToFront As Boolean, Optional extraArgs As String = "")
+Sub ZoteroCommand(cmd As String, bringToFront As Boolean, Optional extraArgs As String = "", _
+        Optional ByVal expectedWindow As Variant)
     Dim cds As COPYDATASTRUCT
     Dim a$, args$, name$, templateVersion$
     Dim i As Long
@@ -266,6 +317,9 @@ Sub ZoteroCommand(cmd As String, bringToFront As Boolean, Optional extraArgs As 
     Dim buf() As Byte
     
     Call FindZoteroWindow
+    If Not IsMissing(expectedWindow) Then
+        If ZotWnd <> expectedWindow Then Exit Sub
+    End If
     If ZotWnd = 0 Then
         Call CitateLog("command " & cmd & " failed: Citate window not found")
         MsgBox ("Word could not communicate with Citate. Please ensure Citate is running and try again. If this problem persists, see https://www.zotero.org/support/word_processor_plugin_troubleshooting")
@@ -314,7 +368,7 @@ Sub ZoteroCommand(cmd As String, bringToFront As Boolean, Optional extraArgs As 
     i = SendMessage(ZotWnd, WM_COPYDATA, 0, cds)
     
     ' Handle error
-    If Err.LastDllError = 5 Then
+    If Err.LastDllError = 5 And IsMissing(expectedWindow) Then
         If Dir("C:\Program Files\Citate\citate.exe") <> "" Then
             Call Shell("""C:\Program Files\Citate\citate.exe"" " & args$, vbNormalFocus)
         ElseIf Dir("C:\Program Files (x86)\Citate\citate.exe") <> "" Then
