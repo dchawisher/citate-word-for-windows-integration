@@ -129,8 +129,10 @@ void insertTemporaryFile(CRange* range) {
 	args[4].bstrVal = SysAllocString(getTemporaryFilePath()); // FileName
 
 	DISPPARAMS params = { args, NULL, 5, 0 };
-	HRESULT hr = range->m_lpDispatch->Invoke(0x7b, IID_NULL, LOCALE_USER_DEFAULT,
-		DISPATCH_METHOD, &params, NULL, NULL, NULL);
+	HRESULT hr = traceWordHRESULT("CRange::InsertFile", [&]() {
+		return range->m_lpDispatch->Invoke(0x7b, IID_NULL, LOCALE_USER_DEFAULT,
+			DISPATCH_METHOD, &params, NULL, NULL, NULL);
+	});
 	for(int i = 0; i < 5; i++) {
 		VariantClear(&args[i]);
 	}

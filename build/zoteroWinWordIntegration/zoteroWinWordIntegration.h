@@ -31,6 +31,16 @@
 
 #include "stdafx.h"
 #include <iostream>
+#include "wordDebugLog.h"
+
+// Only the generated Word wrappers below use this macro. Keep the original
+// InvokeHelper expression/varargs intact (including on ARM64); record the call
+// without changing argument marshalling or touching the COM object again.
+#define InvokeHelper(...) do { \
+	WordCallTrace citateTrace(__FUNCTION__); \
+	try { COleDispatchDriver::InvokeHelper(__VA_ARGS__); } \
+	catch (...) { citateTrace.failed(); throw; } \
+} while (0)
 #include "CApplication.h"
 #include "CBookmark0.h"
 #include "CBookmarks.h"
@@ -58,6 +68,7 @@
 #include "CUndoRecord.h"
 #include "CView0.h"
 #include "CWindow0.h"
+#undef InvokeHelper
 
 enum STATUS {
 	STATUS_OK = 0,

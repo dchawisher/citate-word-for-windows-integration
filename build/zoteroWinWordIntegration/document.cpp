@@ -113,7 +113,9 @@ statusCode __stdcall getDocument(const wchar_t documentName[], document_t** retu
 			pmon->GetDisplayName(pbc, NULL, &pName);
 
 			if(wcscmp(pName, canonicalPath) == 0) {
-				hr = pmon->BindToObject(pbc, NULL, IID_IDispatch, (void **)&pDisp);
+				hr = traceWordHRESULT("IMoniker::BindToObject", [&]() {
+					return pmon->BindToObject(pbc, NULL, IID_IDispatch, (void **)&pDisp);
+				});
 				pmon->Release();
 				break;
 			}
@@ -139,7 +141,9 @@ statusCode __stdcall getDocument(const wchar_t documentName[], document_t** retu
 		CLSID clsid;
 		CLSIDFromProgID(L"Word.Application", &clsid); 
 		// Get running Word instance
-		GetActiveObject(clsid, NULL, (IUnknown**)&pUnk);
+		traceWordHRESULT("GetActiveObject(Word)", [&]() {
+			return GetActiveObject(clsid, NULL, (IUnknown**)&pUnk);
+		});
 		if(pUnk == NULL) {
 			DIE(L"Could not find a running Word instance.");
 		}
@@ -372,6 +376,8 @@ statusCode __stdcall cursorInField(document_t *doc, const wchar_t fieldType[],
 	CSelection selection = doc->comWindow.get_Selection();
 	
 	if(wcscmp(fieldType, L"Field") == 0) {
+		// Suspend redraw before changing revision display and navigating fields.
+		ENSURE_OK(setScreenUpdatingStatus(doc, false));
 		ENSURE_OK(prepareReadFieldCode(doc))
 
 		CFields rangeFields = selection.get_Fields();
@@ -700,7 +706,9 @@ statusCode getNextFieldFromEnumerator(document_t* doc, IEnumVARIANT* enumerator,
 	VARIANT var;
 	do {
 		// Check that the enumerator has more fields to give
-		if(enumerator->Next(1, &var, NULL) != S_OK) {
+		if(traceWordHRESULT("IEnumVARIANT::Next(field)", [&]() {
+			return enumerator->Next(1, &var, NULL);
+		}) != S_OK) {
 			*returnValue = NULL;
 			return STATUS_OK;
 		}
@@ -1012,8 +1020,10 @@ statusCode __stdcall insertTableOfAuthorities(document_t *doc) {
 	VARIANT result;
 	VariantInit(&result);
 	DISPPARAMS params = { NULL, NULL, 0, 0 };
-	hr = dialog.m_lpDispatch->Invoke(showDispid, IID_NULL, LOCALE_USER_DEFAULT,
-		DISPATCH_METHOD, &params, &result, NULL, NULL);
+	hr = traceWordHRESULT("Word.Dialog::Show(TOA)", [&]() {
+		return dialog.m_lpDispatch->Invoke(showDispid, IID_NULL, LOCALE_USER_DEFAULT,
+			DISPATCH_METHOD, &params, &result, NULL, NULL);
+	});
 	VariantClear(&result);
 	if (FAILED(hr)) {
 		DIE(L"Could not show Word Insert Table of Authorities dialog.");
@@ -1105,72 +1115,10 @@ statusCode __stdcall convertPlaceholdersToFields(document_t *doc, const wchar_t*
 	HANDLE_EXCEPTIONS_END
 }
 
-static bool getDispidByName(IDispatch* dispatch, const wchar_t* name, DISPID* dispid) {
-	LPOLESTR names[] = { (LPOLESTR) name };
-	return SUCCEEDED(dispatch->GetIDsOfNames(IID_NULL, names, 1, LOCALE_USER_DEFAULT, dispid));
-}
-
-static bool putFindBoolProperty(COleDispatchDriver& comFind, const wchar_t* name, BOOL value) {
-	DISPID dispid;
-	if (!getDispidByName(comFind.m_lpDispatch, name, &dispid)) {
-		return false;
-	}
-	static BYTE parms[] = VTS_BOOL;
-	comFind.InvokeHelper(dispid, DISPATCH_PROPERTYPUT, VT_EMPTY, NULL, parms, value);
-	return true;
-}
-
-// Runs Word's Find over comRange for the literal findText. The generated COM wrappers
-// do not cover the Find object, so it is driven by name through IDispatch. On success
-// comRange is redefined to the matched text and true is returned.
-static bool findNextInRange(CRange& comRange, const wchar_t* findText) {
-	DISPID dispid;
-	if (!getDispidByName(comRange.m_lpDispatch, L"Find", &dispid)) {
-		return false;
-	}
-	LPDISPATCH findDispatch = NULL;
-	comRange.InvokeHelper(dispid, DISPATCH_PROPERTYGET, VT_DISPATCH, (void*) &findDispatch, NULL);
-	if (!findDispatch) {
-		return false;
-	}
-	COleDispatchDriver comFind(findDispatch);
-
-	if (!getDispidByName(comFind.m_lpDispatch, L"Text", &dispid)) {
-		return false;
-	}
-	static BYTE bstrParms[] = VTS_BSTR;
-	comFind.InvokeHelper(dispid, DISPATCH_PROPERTYPUT, VT_EMPTY, NULL, bstrParms, findText);
-
-	if (!getDispidByName(comFind.m_lpDispatch, L"Wrap", &dispid)) {
-		return false;
-	}
-	static BYTE longParms[] = VTS_I4;
-	comFind.InvokeHelper(dispid, DISPATCH_PROPERTYPUT, VT_EMPTY, NULL, longParms,
-		(long) 0 /* wdFindStop */);
-
-	if (!putFindBoolProperty(comFind, L"Forward", TRUE)
-			|| !putFindBoolProperty(comFind, L"MatchCase", TRUE)
-			|| !putFindBoolProperty(comFind, L"MatchWholeWord", FALSE)
-			|| !putFindBoolProperty(comFind, L"MatchWildcards", FALSE)
-			|| !putFindBoolProperty(comFind, L"MatchSoundsLike", FALSE)
-			|| !putFindBoolProperty(comFind, L"MatchAllWordForms", FALSE)
-			|| !putFindBoolProperty(comFind, L"Format", FALSE)) {
-		return false;
-	}
-
-	if (!getDispidByName(comFind.m_lpDispatch, L"Execute", &dispid)) {
-		return false;
-	}
-	BOOL found = FALSE;
-	comFind.InvokeHelper(dispid, DISPATCH_METHOD, VT_BOOL, (void*) &found, NULL);
-	return found != FALSE;
-}
-
-// Finds each token's first occurrence outside a field within the paragraph containing
-// the selection and converts it to an (empty) field coded TEMP, mirroring
-// convertPlaceholdersToFields. Tokens that are not found are skipped, so the returned
-// list can be shorter than nTokens; callers converting one token per call get an
-// unambiguous mapping.
+// Verifies that each token is the exact text immediately before the collapsed
+// selection and converts it to an empty field coded TEMP. Keeping verification and
+// replacement in one native call avoids a stale-selection race and avoids Word Find
+// or any document-wide field scan.
 statusCode __stdcall convertTokensToFields(document_t *doc, const wchar_t* tokens[], const unsigned long nTokens,
 		const unsigned short noteType, const wchar_t fieldType[], listNode_t** returnNode) {
 	HANDLE_EXCEPTIONS_BEGIN
@@ -1182,35 +1130,36 @@ statusCode __stdcall convertTokensToFields(document_t *doc, const wchar_t* token
 	listNode_t* fieldListEnd = NULL;
 
 	for (unsigned long i = 0; i < nTokens; i++) {
-		// Re-derive the paragraph per token, since each conversion edits it
 		CSelection comSelection = doc->comWindow.get_Selection();
-		CRange comTempRange = comSelection.get_Range();
-		CRange comSearchRange = comTempRange.get_Duplicate();
-		comSearchRange.Expand(4 /* wdParagraph */);
-		long paragraphEnd = comSearchRange.get_End();
-
-		bool located = false;
-		while (findNextInRange(comSearchRange, tokens[i])) {
-			// Guard against Find running past the end of the paragraph
-			if (comSearchRange.get_End() > paragraphEnd) {
-				break;
-			}
-			// Best-effort skip of occurrences within existing fields (e.g. text of
-			// a rendered citation)
-			CFields comFields = comSearchRange.get_Fields();
-			if (comFields.get_Count() > 0) {
-				comSearchRange.Collapse(0 /* wdCollapseEnd */);
-				comSearchRange.put_End(paragraphEnd);
-				continue;
-			}
-			located = true;
-			break;
-		}
-		if (!located) {
+		CRange comSelectionRange = comSelection.get_Range();
+		long cursor = comSelectionRange.get_Start();
+		if (cursor != comSelectionRange.get_End()) {
 			continue;
 		}
 
-		CRange insertRange = comSearchRange.get_Duplicate();
+		CRange comParagraphRange = comSelectionRange.get_Duplicate();
+		comParagraphRange.Expand(4 /* wdParagraph */);
+		long tokenLength = (long) wcslen(tokens[i]);
+		if (!tokenLength || cursor - tokenLength < comParagraphRange.get_Start()) {
+			continue;
+		}
+
+		CRange insertRange = comSelectionRange.get_Duplicate();
+		insertRange.put_Start(cursor - tokenLength);
+		insertRange.put_End(cursor);
+		CString rangeText = insertRange.get_Text();
+		CFields comFields = insertRange.get_Fields();
+		// Fields.Count can be zero when the range lies wholly inside a field's
+		// code or displayed result, so use Word's range information as well.
+		COleVariant inFieldCode(insertRange.get_Information(44 /* wdInFieldCode */));
+		COleVariant inFieldResult(insertRange.get_Information(45 /* wdInFieldResult */));
+		inFieldCode.ChangeType(VT_BOOL);
+		inFieldResult.ChangeType(VT_BOOL);
+		if (rangeText.Compare(tokens[i]) != 0 || comFields.get_Count() > 0
+				|| inFieldCode.boolVal != VARIANT_FALSE
+				|| inFieldResult.boolVal != VARIANT_FALSE) {
+			continue;
+		}
 		field_t *newField;
 
 		if (insertRange.get_StoryType() == 1) {

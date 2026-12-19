@@ -27,6 +27,40 @@ const { FileUtils } = ChromeUtils.importESModule("resource://gre/modules/FileUti
 
 var { Zotero } = ChromeUtils.importESModule("chrome://zotero/content/zotero.mjs");
 var field_t, document_t, fieldListNode_t, progressFunction_t, lib, libPath, f, fieldPtr;
+var setDebugLogPath, fileLoggingEnabled = false;
+
+function configureFileLogging() {
+	fileLoggingEnabled = !!Zotero.Prefs.get('debug.logToFile');
+	try {
+		let path = fileLoggingEnabled
+			? PathUtils.join(Zotero.Debug.getFileLoggingDirectory(), 'citate-word-native.log')
+			: '';
+		let error = setDebugLogPath(path);
+		if (error) throw new Error(`Could not open Word debug log (Windows error ${error})`);
+		if (fileLoggingEnabled) Zotero.debug(`Word native file logging enabled; DLL: ${libPath.path}`);
+	}
+	catch (e) {
+		// Diagnostics must not prevent a Word command from running.
+		Zotero.logError(e);
+	}
+}
+
+function traceNativeFunction(name, nativeFunction) {
+	return function (...args) {
+		if (!fileLoggingEnabled) return nativeFunction(...args);
+		Zotero.debug(`Word native ${name} BEGIN`, 3);
+		try {
+			let result = nativeFunction(...args);
+			Zotero.debug(`Word native ${name} RETURN`
+				+ (typeof result == 'number' ? ` status=${result}` : ''), 3);
+			return result;
+		}
+		catch (e) {
+			Zotero.debug(`Word native ${name} THROW: ${e}`, 1);
+			throw e;
+		}
+	};
+}
 
 /**
  * Loads libzoteroWinWordIntegration.dll and initializes js-ctypes functions
@@ -139,6 +173,7 @@ function init() {
 			ctypes.jschar.ptr.ptr, ctypes.unsigned_long, ctypes.unsigned_short,
 			ctypes.jschar.ptr, fieldListNode_t.ptr.ptr),
 
+		// Convert exact token text immediately before the Word caret into fields.
 		// statusCode convertTokensToFields(document_t *doc, wchar_t* tokens[],
 		//		unsigned long nTokens, unsigned short noteType, wchar_t fieldType[], listNode_t** returnNode);
 		convertTokensToFields: lib.declare("convertTokensToFields", ctypes.stdcall_abi, statusCode, document_t.ptr,
@@ -198,6 +233,17 @@ function init() {
 	};
 	
 	fieldPtr = new ctypes.PointerType(field_t);
+	setDebugLogPath = lib.declare('setDebugLogPath', ctypes.stdcall_abi,
+		ctypes.unsigned_long, ctypes.jschar.ptr);
+	for (let name of Object.keys(f)) {
+		f[name] = traceNativeFunction(name, f[name]);
+	}
+	configureFileLogging();
+	let logObserver = Zotero.Prefs.registerObserver('debug.logToFile', configureFileLogging);
+	Zotero.addShutdownListener(() => {
+		setDebugLogPath('');
+		Zotero.Prefs.unregisterObserver(logObserver);
+	});
 }
 
 /**
