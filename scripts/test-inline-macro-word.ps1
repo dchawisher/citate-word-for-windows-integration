@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
-    [string] $DllPath
+    [string] $DllPath,
+    [switch] $TemplateOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,7 +32,7 @@ try {
     Write-Host "Preparing native connector..."
     New-Item -ItemType Directory -Path $testDirectory | Out-Null
     $localDllPath = [IO.Path]::GetFullPath($DllPath)
-    $localTemplatePath = Join-Path $testDirectory "Citate.dotm"
+    $localTemplatePath = Join-Path $testDirectory "CitateTest.dotm"
     $templatePath = Join-Path (Split-Path -Parent $DllPath) "Citate.dotm"
     Copy-Item -LiteralPath $templatePath -Destination $localTemplatePath
 
@@ -406,61 +407,45 @@ public sealed class CitateCopyDataReceiver : IDisposable
     }
 
     Write-Host "Starting isolated hidden Word..."
-    if (Get-Process WINWORD -ErrorAction SilentlyContinue) {
-        throw "Close all Word windows before running this focused test"
+    $before = @(Get-Process WINWORD -ErrorAction SilentlyContinue | ForEach-Object Id)
+    if ($before -and !$TemplateOnly) {
+        throw "Close all Word windows before running native connector tests"
     }
-    $wordPath = (Get-ItemProperty "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\WINWORD.EXE").'(default)'
-    if (-not $wordPath) {
-        throw "Could not locate WINWORD.EXE"
+    # A new COM instance avoids taking over an open document. The native DLL can
+    # fall back to the active Word process, so only exercise it with Word closed.
+    $instance = New-Object -ComObject Word.Application
+    $created = @(Get-Process WINWORD | Where-Object { $_.Id -notin $before })
+    if ($created.Count -ne 1 -or $instance.Visible -or $instance.Documents.Count) {
+        throw "Could not identify a new empty Word instance"
     }
-    $wordProcess = Start-Process -FilePath $wordPath -ArgumentList "/Automation -Embedding /a /q /n" -PassThru
-    $activationDeadline = [DateTime]::UtcNow.AddSeconds(20)
-    while (-not $word -and [DateTime]::UtcNow -lt $activationDeadline) {
-        try {
-            $word = [Runtime.InteropServices.Marshal]::GetActiveObject("Word.Application")
-        }
-        catch {
-            Start-Sleep -Milliseconds 100
-        }
-    }
-    if (-not $word) {
-        throw "Isolated Word instance did not register for COM automation within 20 seconds"
-    }
-
-    Write-Host "Word registered; waiting for COM readiness..."
-    $readinessDeadline = [DateTime]::UtcNow.AddSeconds(20)
-    while (-not $document -and [DateTime]::UtcNow -lt $readinessDeadline) {
-        try {
-            $word.Visible = $false
-            Write-Host "Word visibility configured."
-            $word.DisplayAlerts = 0
-            Write-Host "Word alerts configured."
-            $word.AutomationSecurity = 1
-            $document = $word.Documents.Open($localTemplatePath, $false, $false)
-        }
-        catch [Runtime.InteropServices.COMException] {
-            if ($_.Exception.HResult -ne -2147418111) { # RPC_E_CALL_REJECTED
-                throw
-            }
-            Start-Sleep -Milliseconds 100
+    $wordProcess = $created[0]
+    $word = $instance
+    $word.DisplayAlerts = 0
+    # A startup template can win Word's macro lookup even when the test copy
+    # is active. Unload it for this isolated instance only.
+    foreach ($addin in $word.AddIns) {
+        if ($addin.Name -eq "Citate.dotm" -and $addin.Installed) {
+            $addin.Installed = $false
         }
     }
-    if (-not $document) {
-        throw "Isolated Word instance did not become ready within 20 seconds"
-    }
+    $word.AutomationSecurity = 1
+    $document = $word.Documents.Open($localTemplatePath, $false, $false, $false)
+    $word.AutomationSecurity = 3
     $document.Activate()
 
     Write-Host "Checking compiled template keybindings..."
-    $word.Run("AutoExec")
+    $word.Run("Zotero.AutoExec")
     $word.CustomizationContext = $document
-    $ctrlShiftZ = $word.BuildKeyCode(512, 256, 90) # wdKeyControl, wdKeyShift, wdKeyZ
+    $ctrlShiftZ = $word.BuildKeyCode(512, [ref]256, [ref]90) # wdKeyControl, wdKeyShift, wdKeyZ
     $citationBinding = $word.FindKey($ctrlShiftZ)
     if ($citationBinding.Command -notmatch "ZoteroExpandMacrosOrCite$") {
         throw "Ctrl+Shift+Z is not bound to ZoteroExpandMacrosOrCite in the compiled template"
     }
-    $backslashBinding = $word.FindKey($word.BuildKeyCode(220))
-    if ($backslashBinding.Command -match "CitateMacroPillTrigger|ZoteroExpandMacrosOrCite") {
-        throw "The compiled template still intercepts the ordinary backslash key"
+    Assert-Equal $citationBinding.Context.FullName $localTemplatePath "The shortcut belongs to another template"
+    foreach ($binding in $word.KeyBindings) {
+        if ($binding.KeyCode -eq $word.BuildKeyCode(220)) { # wdKeyBackSlash
+            throw "The compiled template intercepts the ordinary backslash key"
+        }
     }
 
     Write-Host "Checking compiled VBA integration payloads..."
@@ -499,6 +484,11 @@ public sealed class CitateCopyDataReceiver : IDisposable
     }
     $copyDataReceiver.Dispose()
     $copyDataReceiver = $null
+
+    if ($TemplateOnly) {
+        Write-Host "PASS: compiled shortcut, unbound backslash, expansion and fallback payloads"
+        return
+    }
 
     Write-Host "Attaching native connector..."
     $status = [CitateWordIntegrationNative]::GetDocument($document.FullName, [ref] $nativeDocument)

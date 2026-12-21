@@ -25,7 +25,7 @@ Option Explicit
 
 ' Version of the Citate VBA template code, stamped on every log line. Bump
 ' whenever the .bas sources change so logs identify which build produced them.
-Public Const CITATE_VBA_VERSION As String = "1.1.0"
+Public Const CITATE_VBA_VERSION As String = "1.2.1"
 
 Private Const CP_UTF8 = 65001
 Private Const WM_COPYDATA = &H4A
